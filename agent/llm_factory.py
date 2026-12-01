@@ -69,6 +69,13 @@ class ClaudeLLM(anthropic.LLM):
     def __init__(self, *, model: str, effort: str | None = DEFAULT_EFFORT, **kwargs) -> None:
         super().__init__(model=model, **kwargs)
         self._request_body: dict = {}
+        # Anthropic compiles strict tool schemas on first use, for 13-24 s
+        # after a quiet day (live calls 2026-11-30 and 12-01; measured 16 s
+        # strict, 1 s without). While False, requests carry the same schemas
+        # without the strict flag; worker._warm_prompt_cache compiles them in
+        # the background and sets it back. Strict stays the normal mode: in
+        # evals the model booked and read back worse without it.
+        self.strict_ready = True
         if model.startswith(_THINKING_CONTROL_PREFIXES):
             self._request_body["thinking"] = {"type": "disabled"}
             if effort:
@@ -84,6 +91,14 @@ class ClaudeLLM(anthropic.LLM):
                 if extra.pop(key, None) is not None:
                     logger.debug("dropped %s for %s", key, self.model)
             extra["extra_body"] = {**self._request_body, **(extra.get("extra_body") or {})}
+        if not self.strict_ready and kwargs.get("tools") and kwargs.get("tool_choice") != "none":
+            # extra_body wins over the body the plugin builds.
+            relaxed = llm.ToolContext(kwargs["tools"]).parse_function_tools("anthropic", strict=True)
+            for tool in relaxed:
+                tool.pop("strict", None)
+            if relaxed:
+                relaxed[-1]["cache_control"] = {"type": "ephemeral"}
+                extra["extra_body"] = {**(extra.get("extra_body") or {}), "tools": relaxed}
         stream = super().chat(extra_kwargs=extra, **kwargs)
         stream.__class__ = _RefusalAwareStream
         return stream

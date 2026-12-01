@@ -153,3 +153,25 @@ def times_said(text: str, candidates, language: str = "sl") -> set[str]:
         if word and re.search(rf"\b{lead}\s+{re.escape(word)}\b", low):
             found.add(t)
     return found
+
+
+_SL_HALF_SAID = re.compile(
+    r"\bp[oó]l\s+(" + "|".join(sorted(_SL_AT.values(), key=len, reverse=True)) + r")\b", re.I
+)
+_SL_AT_HOUR = {word: hour for hour, word in _SL_AT.items()}
+
+
+def half_hour_note(text: str, language: str = "sl") -> str | None:
+    """"ob pol treh" -> "pol treh = 2:30 / 14:30". The model kept taking it as
+    the English "half three" (15:30, live call 2026-11-30), so the turn that
+    names a Slovenian half hour is handed to it with the clock time."""
+    if language != "sl":
+        return None
+    notes = []
+    for m in _SL_HALF_SAID.finditer(str(text or "")):
+        word = m.group(1).lower()
+        hour = _SL_AT_HOUR[word] - 1
+        note = f"pol {word} = " + ("0:30 / 12:30" if hour == 0 else f"{hour}:30 / {hour + 12}:30")
+        if note not in notes:
+            notes.append(note)
+    return ", ".join(notes) or None
