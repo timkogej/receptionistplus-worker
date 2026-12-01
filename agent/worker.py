@@ -52,9 +52,12 @@ from agent.call_policy import (
     duration_seconds,
     normalize_phone,
 )
+from livekit.agents import APIConnectOptions
+from agent.audio_gain import env_volume, scaled
 from agent.company_prompt import render_company_prompt
 from agent.config import Settings
 from agent.dates import ENGLISH_WEEKDAYS, SLOVENIAN_WEEKDAYS, WEEKDAYS, slovenian_number, spoken_date_phrase
+from agent.spoken_time import half_hour_note
 from agent.static_prompt import ALL_FEATURES, build_static_prompt
 from agent.supabase_client import SupabaseClient
 from agent.business_info import (
@@ -192,8 +195,9 @@ CALLER_SILENCE_SEC = 9.0
 # ambience under the whole call. Volumes are low on purpose — on an 8 kHz
 # phone line anything louder competes with speech. Switch off with
 # THINKING_SOUND=off / AMBIENT_SOUND=off in the env.
-THINKING_SOUND_VOLUME = 0.55
-AMBIENT_SOUND_VOLUME = 0.12
+# 0.55 was far too loud on a real phone call (2026-12-01).
+THINKING_SOUND_VOLUME = env_volume("THINKING_SOUND_VOLUME", 0.15)
+AMBIENT_SOUND_VOLUME = env_volume("AMBIENT_SOUND_VOLUME", 0.06)
 
 # Rambling-caller redirect (2026-09-08). In "stt" turn detection a turn ends
 # on SILENCE, so a caller who monologues without pausing never produces an
@@ -268,7 +272,9 @@ _KNOWN_FILLER_TEXTS = frozenset(
 # caller's turn ended starts with a short "Trenutek." (2026-10-26: Tim found
 # the silences on a live call too long; LLM ttft p90 ~1.4s, max ~3s). Only
 # the slow replies get it: a typical one has its first sentence by ~1.2s.
-THINKING_FILLER_AFTER_SEC = 1.8
+# 2.6 since 2026-12-01 (1.8 before): "Trenutek." in front of a plain hello
+# sounded odd, and a first reply of ~2 s no longer needs it.
+THINKING_FILLER_AFTER_SEC = 2.6
 _THINKING_FILLERS = tuple(
     sorted({p for code in SUPPORTED_LANGUAGES for p in pack(code).thinking_fillers}, key=len, reverse=True)
 )
@@ -281,6 +287,11 @@ def _without_thinking_filler(text: str) -> str:
         if text.startswith(filler):
             return text[len(filler):].lstrip()
     return text
+
+
+# How long the background warm-up may take (compiling the strict tool schemas
+# has taken 24 s). The caller never waits for it.
+WARM_TIMEOUT_SEC = 60.0
 
 
 async def _warm_prompt_cache(session_llm, agent) -> None:
@@ -299,19 +310,44 @@ async def _warm_prompt_cache(session_llm, agent) -> None:
     if not hasattr(primary, "_opts") or getattr(primary._opts, "caching", None) != "ephemeral":
         return
     started = time.monotonic()
-    try:
+
+    async def first_token(strict: bool) -> None:
         ctx = llm.ChatContext()
         ctx.add_message(role="system", content=agent.instructions)
         ctx.add_message(role="user", content="Halo?")
-        stream = primary.chat(chat_ctx=ctx, tools=list(agent.tools))
+        ready = primary.strict_ready
+        primary.strict_ready = strict
+        try:
+            # The request is built inside chat(), before it returns.
+            stream = primary.chat(
+                chat_ctx=ctx,
+                tools=list(agent.tools),
+                conn_options=APIConnectOptions(max_retry=1, timeout=WARM_TIMEOUT_SEC),
+            )
+        finally:
+            primary.strict_ready = ready
         try:
             async for _chunk in stream:
                 break
         finally:
             await stream.aclose()
+
+    async def relaxed() -> None:
+        await first_token(False)
+        logger.info("prompt cache warmed (relaxed) in %.2fs", time.monotonic() - started)
+
+    async def strict() -> None:
+        await first_token(True)
+        primary.strict_ready = True
         logger.info("prompt cache warmed in %.2fs", time.monotonic() - started)
-    except Exception:
-        logger.warning("prompt cache warm-up failed", exc_info=True)
+
+    if hasattr(primary, "strict_ready"):
+        primary.strict_ready = False  # until the strict request has answered
+    else:
+        return
+    for result in await asyncio.gather(relaxed(), strict(), return_exceptions=True):
+        if isinstance(result, Exception):
+            logger.warning("prompt cache warm-up failed: %r", result)
 
 
 async def _with_thinking_filler(stream, make_filler, after_sec: float):
@@ -616,7 +652,42 @@ def _build_system_prompt(
     return "\n\n".join(parts)
 
 
-class BootstrapAgent(Agent):
+def with_half_hour_notes(chat_ctx: llm.ChatContext, language: str) -> llm.ChatContext:
+    """A copy of `chat_ctx` where a caller turn that names (or answers a reply
+    that named) a Slovenian half hour carries the clock time. Only what the
+    model reads: the session history and the transcript stay as spoken. The
+    same turn always gets the same note, so the prompt cache still holds."""
+    ctx = chat_ctx.copy()
+    offered = ""
+    for i, item in enumerate(ctx.items):
+        if getattr(item, "type", None) != "message":
+            continue
+        text = item.text_content or ""
+        if item.role == "assistant":
+            offered = text
+        elif item.role == "user":
+            note = half_hour_note(text, language)
+            if not note:
+                # A yes to a read-back; a list of offered times says nothing.
+                note = half_hour_note(offered, language)
+                if note and "," in note:
+                    note = None
+            if note:
+                ctx.items[i] = item.model_copy(
+                    update={"content": [*item.content, f"(clock times, not said by the caller: {note})"]}
+                )
+    return ctx
+
+
+class QuieterAgent(Agent):
+    """Agent whose TTS is played at VOICE_VOLUME. Pre-rendered audio doesn't
+    pass through tts_node and is scaled where it is played."""
+
+    def tts_node(self, text, model_settings):
+        return scaled(Agent.default.tts_node(self, text, model_settings))
+
+
+class BootstrapAgent(QuieterAgent):
     """Placeholder that holds the session while company data is still loading.
 
     Disclosure-first bootstrap (2026-09-22): the session starts, and the AI
@@ -654,7 +725,7 @@ class BootstrapAgent(Agent):
         raise StopResponse
 
 
-class ReceptionistAgent(Agent):
+class ReceptionistAgent(QuieterAgent):
     """Agent with a canned, language-correct redirect for rambling callers.
 
     Overrides the SDK default `on_user_turn_exceeded`, which calls
@@ -816,6 +887,7 @@ class ReceptionistAgent(Agent):
         chunk_id = ""
         filtering = True
         dropped = 0
+        chat_ctx = with_half_hour_notes(chat_ctx, self._language)
         async for chunk in Agent.default.llm_node(self, chat_ctx, tools, model_settings):
             if not filtering:
                 yield chunk
@@ -1386,7 +1458,7 @@ async def _speak_and_close(
     try:
         await gate_session.start(
             room=ctx.room,
-            agent=Agent(
+            agent=QuieterAgent(
                 instructions=(
                     "You only ever speak one fixed message and take no other "
                     "action; you have no tools."
@@ -1643,7 +1715,7 @@ async def entrypoint(ctx: JobContext) -> None:
         message = pack(current).technical_difficulty
         try:
             if current == "sl":
-                audio = audio_frames_from_file(str(TECHNICAL_DIFFICULTY_AUDIO_PATH))
+                audio = scaled(audio_frames_from_file(str(TECHNICAL_DIFFICULTY_AUDIO_PATH)))
                 await asyncio.wait_for(
                     target_session.say(message, audio=audio), timeout=8.0
                 )
@@ -2579,7 +2651,7 @@ async def entrypoint(ctx: JobContext) -> None:
         path = greeting_audio.cached(text, voice_key)
         if path is not None:
             return session.say(
-                text, audio=audio_frames_from_file(str(path)), allow_interruptions=allow_interruptions
+                text, audio=scaled(audio_frames_from_file(str(path))), allow_interruptions=allow_interruptions
             ), True
         handle = session.say(text, allow_interruptions=allow_interruptions)
 
