@@ -66,6 +66,11 @@ class BookingExtras:
     def __bool__(self) -> bool:
         return bool(self.questions or self.advice)
 
+    def not_for(self, service_ids) -> list[str]:
+        """Questions for other services only: never spoken for these
+        (live call 2026-12-02: the Športna masaža question on Masaža glave)."""
+        return [q.text for q in self.questions if q.service_ids and not q.applies_to(service_ids or [])]
+
     def questions_for(self, service_ids) -> list[str]:
         return [q.text for q in self.questions if q.applies_to(service_ids)]
 

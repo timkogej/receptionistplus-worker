@@ -7,6 +7,7 @@ webhook data instead of a hardcoded fake salon.
 from __future__ import annotations
 
 from collections import Counter
+from agent.sl_names import name_forms
 
 from agent.dates import slovenian_euros, slovenian_minutes
 
@@ -30,6 +31,11 @@ def spoken_employee_names(employees: list[dict]) -> dict[str, str]:
         )
         for emp in employees
     }
+
+
+def _cases(name: str) -> str:
+    forms = name_forms(name)
+    return f' (pri {forms["loc"]}, z {forms["ins"]})' if forms else ""
 
 
 def render_company_prompt(
@@ -113,7 +119,7 @@ def _render_company_prompt_sl(init_data: dict, hours_known: bool = False) -> str
         role = f' ({emp["subtitle"]})' if emp.get("subtitle") else ""
         lines.append(
             f'- {emp["label"]}{role} (ID zaposlenega: {emp["id"]}) — '
-            f'v pogovoru: {employee_names[emp["id"]]}'
+            f'v pogovoru: {employee_names[emp["id"]]}' + _cases(employee_names[emp["id"]])
         )
 
     if company.get("multiple_services_online"):

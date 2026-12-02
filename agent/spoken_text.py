@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import re
 
+from agent.sl_names import fix_name_cases
+
 _SPOKEN_EMAIL = {"sl": "vaš e-naslov", "en": "your email address", "de": "Ihre E-Mail-Adresse", "hr": "vašu e-adresu", "it": "il suo indirizzo email"}
 
 
@@ -511,6 +513,10 @@ class SpokenTextFilter:
         return text
 
 
+def _norm(text: str) -> str:
+    return " ".join(re.sub(r"[^\w\s]", " ", (text or "").lower()).split())
+
+
 class OneQuestion:
     """A SpokenTextFilter's output with every question after the first left
     out: on the phone two at once get one answer, or both in the wrong order
@@ -519,8 +525,11 @@ class OneQuestion:
 
     _END = re.compile(r"[.!?\u2026]+\s+")
 
-    def __init__(self, inner) -> None:
+    def __init__(self, inner, *, never=(), names=(), language: str = "sl") -> None:
         self._inner = inner
+        # The owner's questions for services other than this one.
+        self._never = [_norm(q)[:40] for q in never if _norm(q)]
+        self._names = [n for n in names if n] if language == "sl" else []
         self._held = ""
         self._asked = False
 
@@ -533,6 +542,10 @@ class OneQuestion:
             if not m and not final:
                 break  # TTS waits for the whole sentence anyway
             sentence, self._held = self._held[:end], self._held[end:]
+            if self._never and any(q in _norm(sentence) for q in self._never):
+                continue
+            if self._names:
+                sentence = fix_name_cases(sentence, self._names)
             if sentence.rstrip().endswith("?"):
                 if self._asked:
                     continue
