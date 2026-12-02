@@ -176,7 +176,7 @@ class CompanyPromptIntegration(unittest.TestCase):
 
     def test_shared_first_name_gets_full_label(self):
         block = render_company_prompt(_INIT, "sl")
-        self.assertIn("v pogovoru: Luka\n", block + "\n")
+        self.assertIn("v pogovoru: Luka (pri Luki, z Luko)\n", block + "\n")
         self.assertIn("v pogovoru: Maja Hribar", block)
 
 

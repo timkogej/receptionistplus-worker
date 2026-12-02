@@ -54,7 +54,7 @@ from agent.call_policy import (
 )
 from livekit.agents import APIConnectOptions
 from agent.audio_gain import env_volume, scaled
-from agent.company_prompt import render_company_prompt
+from agent.company_prompt import render_company_prompt, spoken_employee_names
 from agent.config import Settings
 from agent.dates import ENGLISH_WEEKDAYS, SLOVENIAN_WEEKDAYS, WEEKDAYS, slovenian_number, spoken_date_phrase
 from agent.spoken_time import half_hour_note
@@ -197,6 +197,7 @@ CALLER_SILENCE_SEC = 9.0
 # phone line anything louder competes with speech. Switch off with
 # THINKING_SOUND=off / AMBIENT_SOUND=off in the env.
 # 0.55 was far too loud on a real phone call (2026-12-01).
+GREETING_DELAY_SEC = float(os.environ.get("GREETING_DELAY_SEC", "0.5"))
 THINKING_SOUND_VOLUME = env_volume("THINKING_SOUND_VOLUME", 0.15)
 AMBIENT_SOUND_VOLUME = env_volume("AMBIENT_SOUND_VOLUME", 0.06)
 
@@ -763,9 +764,13 @@ class ReceptionistAgent(QuieterAgent):
         thinking_filler: bool = True,
         phone_first: bool = False,
         audio_tags: bool = False,
+        booking_tools=None,
+        staff_names=(),
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
+        self._booking_tools = booking_tools
+        self._staff_names = list(staff_names)
         # The TTS reads "[warm]"-style tags (audio_tags_supported).
         self._audio_tags = audio_tags
         self._language = language
@@ -830,6 +835,14 @@ class ReceptionistAgent(QuieterAgent):
         ):
             yield chunk
 
+    def _questions_not_for_now(self) -> list[str]:
+        bt = self._booking_tools
+        extras = getattr(bt, "extras", None)
+        if not extras:
+            return []
+        interest = getattr(bt, "booking_interest", None) or {}
+        return extras.not_for(interest.get("service_ids") or [])
+
     async def _masked_llm_node(self, chat_ctx, tools, model_settings):
         """_llm_node_filtered, then SpokenTextFilter over the text."""
         stream = self._llm_node_filtered(chat_ctx, tools, model_settings)
@@ -856,7 +869,7 @@ class ReceptionistAgent(QuieterAgent):
             phone_first=phone_first,
             keep_audio_tags=self._audio_tags,
             details_asked=caller_asked_price_or_time(last_user),
-        ))
+        ), never=self._questions_not_for_now(), names=self._staff_names, language=self._language)
         chunk_id = ""
         async for chunk in stream:
             if isinstance(chunk, str):
@@ -1113,6 +1126,8 @@ def build_receptionist_agent(
     return ReceptionistAgent(
         language=language,
         private_emails=booking_tools.private_emails,
+        booking_tools=booking_tools,
+        staff_names=list(spoken_employee_names(company_data.get("employees_ui", [])).values()),
         on_thinking_filler=on_thinking_filler,
         thinking_filler=thinking_filler,
         phone_first=not caller_phone and customer_lookup,
@@ -2674,6 +2689,9 @@ async def entrypoint(ctx: JobContext) -> None:
         task.add_done_callback(greeting_render_tasks.discard)
         return handle, False
 
+    # The first syllables were lost on the phone (live call 2026-12-02):
+    # the caller's audio path needs a moment after the answer.
+    await asyncio.sleep(GREETING_DELAY_SEC)
     greeting_state["opening_at"] = round(_t(), 3)
     disclosure_handle, greeting_state["cached"] = _say_greeting_part(
         greeting.opening, allow_interruptions=False
