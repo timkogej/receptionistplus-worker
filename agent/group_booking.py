@@ -23,7 +23,7 @@ import logging
 from livekit.agents import RunContext, function_tool
 
 from agent import booking_client
-from agent.spoken_time import spoken_time
+from agent.spoken_time import spoken_time, lists_times, times_said
 from agent.booking_client import BookingError
 from agent.booking_extras import answers_note
 from agent.call_policy import normalize_phone
@@ -252,6 +252,32 @@ class GroupBooking:
                 return [emp, *rest]
         return None
 
+    def _confirmed_option(self, context, option: int) -> int:
+        """The option the caller said yes to, when the model passes another
+        (eval 2026-12-02: read back "ob desetih", booked the 13:00 option).
+        Our latest reply naming any of the offered times is the read-back;
+        if it names exactly one option's times, that option wins."""
+        sets = [{s["time"] for s in o["slots"]} for o in self._options]
+        try:
+            items = list(context.session.history.items)
+        except Exception:
+            return option
+        for item in reversed(items):
+            if getattr(item, "type", None) != "message" or getattr(item, "role", None) != "assistant":
+                continue
+            said = times_said(item.text_content or "", sorted(set().union(*sets)), self._bt._language)
+            if not said:
+                continue
+            if lists_times(item.text_content or "", self._bt._language):
+                return option
+            same = [i for i, times in enumerate(sets) if times == said]
+            if same and option not in same:
+                if len(same) == 1:
+                    logger.warning("group option %s replaced by the read-back's %s", option, same[0])
+                    return same[0]
+            return option
+        return option
+
     @function_tool
     async def book_group(
         self,
@@ -280,6 +306,7 @@ class GroupBooking:
         """
         if not 0 <= option < len(self._options) or self._date is None:
             return {"success": False, "error": "unknown_option", "message": "Call find_group_times first."}
+        option = self._confirmed_option(context, option)
         slots = self._options[option]["slots"]
         service_ids = [p["service_id"] for p in self._people]
         questions = self._bt.extras.questions_for(service_ids)

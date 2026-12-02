@@ -97,6 +97,7 @@ from agent.sms_client import (
 from agent.spoken_text import (
     AUDIO_TAGS,
     PHONE_FIRST_QUESTIONS,
+    OneQuestion,
     SpokenTextFilter,
     caller_asked_price_or_time,
     caller_digits,
@@ -371,8 +372,14 @@ async def _with_thinking_filler(stream, make_filler, after_sec: float):
         async for item in it:
             yield item
     finally:
+        # Interrupted before the first chunk: __anext__ must be over before
+        # aclose(), or "asynchronous generator is already running" (live call
+        # 2026-12-01, caller spoke on during the first reply).
         if not first.done():
             first.cancel()
+            await asyncio.wait({first})
+        if not first.cancelled():
+            first.exception()  # retrieved: nobody else will
         aclose = getattr(it, "aclose", None)
         if aclose is not None:
             await aclose()
@@ -842,14 +849,14 @@ class ReceptionistAgent(QuieterAgent):
             and not any(caller_digits(t) for t, r in zip(said, roles) if r == "user")
             and not any(PHONE_FIRST_QUESTIONS.get(self._language, "\0") in t for t, r in zip(said, roles) if r == "assistant")
         )
-        mask = SpokenTextFilter(
+        mask = OneQuestion(SpokenTextFilter(
             self._private_emails,
             self._language,
             heard_digits=heard,
             phone_first=phone_first,
             keep_audio_tags=self._audio_tags,
             details_asked=caller_asked_price_or_time(last_user),
-        )
+        ))
         chunk_id = ""
         async for chunk in stream:
             if isinstance(chunk, str):

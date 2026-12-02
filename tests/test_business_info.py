@@ -69,7 +69,8 @@ class Blocks(unittest.TestCase):
         )
         self.assertIn("+38641555123", known)
         self.assertIn("Ana Novak", known)
-        self.assertNotIn("z Ana?", known)  # the name must be declined (z Ano)
+        self.assertIn("zapišem na ime Ana?", known)  # not "Ali govorim z Ano?"
+        self.assertNotIn("Ali govorim", known)
         self.assertIn("nikoli ne beri na glas", known)
         unknown = B.render_caller_block("+38641555123", None, "en")
         self.assertNotIn("existing customer", unknown)
