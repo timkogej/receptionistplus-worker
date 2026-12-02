@@ -158,6 +158,19 @@ def times_said(text: str, candidates, language: str = "sl") -> set[str]:
 _SL_HALF_SAID = re.compile(
     r"\bp[oó]l\s+(" + "|".join(sorted(_SL_AT.values(), key=len, reverse=True)) + r")\b", re.I
 )
+_SL_HOUR_SAID = r"(?:p[oó]l\s+)?(?:" + "|".join(sorted(_SL_AT.values(), key=len, reverse=True)) + r")"
+_SL_TIME_LIST = re.compile(
+    rf"\bob\s+{_SL_HOUR_SAID}\b[^.!?]*?(?:,|\bin|\bali)\s+(?:ob\s+)?{_SL_HOUR_SAID}\b", re.I
+)
+_EN_TIME_LIST = re.compile(r"\bat\b[^.!?]*\bor\b", re.I)
+
+
+def lists_times(text: str, language: str = "sl") -> bool:
+    """"ob desetih ali enajstih": an offer, not a read-back. times_said sees
+    only the time right after "ob" there, which must not count as agreed."""
+    return bool((_SL_TIME_LIST if language == "sl" else _EN_TIME_LIST).search(str(text or "")))
+
+
 _SL_AT_HOUR = {word: hour for hour, word in _SL_AT.items()}
 
 

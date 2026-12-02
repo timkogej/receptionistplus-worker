@@ -46,6 +46,30 @@ class ThinkingFiller(unittest.TestCase):
                          "Masaža traja trideset minut.")
         self.assertEqual(W._without_thinking_filler("Preverim termine."), "Preverim termine.")
 
+    def test_interrupted_before_the_first_chunk(self):
+        closed = []
+
+        async def slow():
+            try:
+                await asyncio.sleep(5)
+                yield "Ja."
+            finally:
+                await asyncio.sleep(0.01)
+                closed.append(True)
+
+        async def go():
+            async def read():
+                async for _ in W._with_thinking_filler(slow(), lambda: "Trenutek.", 2):
+                    pass
+            task = asyncio.ensure_future(read())
+            await asyncio.sleep(0.05)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        asyncio.run(go())
+        self.assertEqual(closed, [True])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -92,7 +92,7 @@ from agent.call_policy import normalize_phone
 from agent.company_prompt import spoken_employee_names
 from agent.dates import spoken_date_label
 from agent.languages import pack
-from agent.spoken_time import spoken_time, spoken_time_list, spoken_time_map, times_said
+from agent.spoken_time import spoken_time, spoken_time_list, spoken_time_map, lists_times, times_said
 from agent.booking_client import (
     BookingError,
     BookingMalformedResponseError,
@@ -827,6 +827,8 @@ class BookingTools:
             said = times_said(item.text_content or "", free, self._language)
             if not said:
                 continue
+            if lists_times(item.text_content or "", self._language):
+                return time
             if len(said) == 1:
                 agreed = next(iter(said))
                 if agreed != time[:5]:

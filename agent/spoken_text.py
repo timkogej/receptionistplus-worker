@@ -509,3 +509,40 @@ class SpokenTextFilter:
         if self._start_next is not None:
             self._after_cut, self._start_next = self._start_next, None
         return text
+
+
+class OneQuestion:
+    """A SpokenTextFilter's output with every question after the first left
+    out: on the phone two at once get one answer, or both in the wrong order
+    (live call 2026-11-30). The first stays, because the model sees what was
+    spoken and asks the rest later. "Prosim?" and "Kako ste?" don't count."""
+
+    _END = re.compile(r"[.!?\u2026]+\s+")
+
+    def __init__(self, inner) -> None:
+        self._inner = inner
+        self._held = ""
+        self._asked = False
+
+    def _pass(self, text: str, final: bool) -> str:
+        self._held += text
+        out = []
+        while self._held:
+            m = self._END.search(self._held)
+            end = m.end() if m else len(self._held)
+            if not m and not final:
+                break  # TTS waits for the whole sentence anyway
+            sentence, self._held = self._held[:end], self._held[end:]
+            if sentence.rstrip().endswith("?"):
+                if self._asked:
+                    continue
+                if len(sentence.split()) > 2:
+                    self._asked = True
+            out.append(sentence)
+        return "".join(out)
+
+    def feed(self, text: str) -> str:
+        return self._pass(self._inner.feed(text), False)
+
+    def flush(self) -> str:
+        return self._pass(self._inner.flush(), True)
