@@ -61,11 +61,13 @@ class CallerFacingText(unittest.TestCase):
 class SummaryFacts(unittest.TestCase):
     def test_booked_time_comes_from_the_system(self):
         facts = booking_facts(
-            [{"date": "2026-10-29", "time": "13:30", "service_ids": ["41"], "employee": "Maja Hribar"}],
+            [{"date": "2026-10-29", "time": "13:30", "service_ids": ["41"], "employee": "Maja Hribar", "name": "Ana Novak"}],
             {"services": [{"id": 41, "naziv": "Klasična nega obraza"}]},
             "sl",
         )
-        self.assertIn("Klasična nega obraza, četrtek 29. 10. 13:30, Maja Hribar", facts)
+        self.assertIn(
+            "Klasična nega obraza, četrtek 29. 10. 13:30, zaposleni: Maja Hribar, stranka: Ana Novak", facts
+        )
         self.assertEqual(booking_facts([], None, "sl"), "")
 
 

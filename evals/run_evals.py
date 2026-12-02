@@ -159,7 +159,13 @@ def _build(language: str, model: str, context: dict | None = None):
     # Evals have no transfer / portal-link tool, so those get the no-tool
     # guards (static_prompt._NO_FEATURE_GUARDS).
     context.setdefault("features", frozenset())
-    booking_tools = BookingTools("eval-company", company, language=language)
+    booking_tools = BookingTools(
+        "eval-company",
+        company,
+        language=language,
+        # As in the call: SMS confirmation means no email confirmation.
+        email_confirmation=not context.get("sms_confirmation", False),
+    )
     booking_tools.set_caller_customer(context.get("customer"), context.get("caller_phone"))
     # "booking_extras": receptionist_settings-shaped {"booking_questions",
     # "booking_advice"} — the owner's before-booking questions and advice.

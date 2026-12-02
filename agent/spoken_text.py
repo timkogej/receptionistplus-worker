@@ -5,6 +5,7 @@ Kept free of livekit imports so tests can use it directly.
 
 from __future__ import annotations
 
+import logging
 import re
 
 from agent.sl_names import fix_name_cases
@@ -543,6 +544,9 @@ class OneQuestion:
                 break  # TTS waits for the whole sentence anyway
             sentence, self._held = self._held[:end], self._held[end:]
             if self._never and any(q in _norm(sentence) for q in self._never):
+                logging.getLogger("receptionistplus-worker").warning(
+                    "left out a question for another service: %r", sentence[:120]
+                )
                 continue
             if self._names:
                 sentence = fix_name_cases(sentence, self._names)

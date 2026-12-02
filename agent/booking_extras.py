@@ -110,10 +110,14 @@ def render_extras_block(extras: BookingExtras | None, company_data: dict) -> str
             "the caller doesn't know or won't say). If the answer is unclear or contradicts itself "
             "(\"Da.\" then \"Ne, nisem.\"), ask once, briefly, which it is (\"Torej niste?\"). "
             "Ask the question straight, without a lead-in such as \"Preden nadaljujem\", and "
-            "don't thank for the answer. Never ask questions for services that aren't "
-            "being booked.",
+            "don't thank for the answer. get_slots and check_slots return the questions for the "
+            "service being booked in `before_booking_questions`: ask exactly those, and none when "
+            "the field is missing (most services have none).",
         ]
-        lines += [f"- For {_scope(q, names)}: \"{q.text}\"" for q in extras.questions]
+        # Only the every-service ones are listed: with the list for every
+        # service in view the model asked the Športna masaža question on
+        # Masaža glave (live calls 2026-12-02); the rest come with the slots.
+        lines += [f"- For every service: \"{q.text}\"" for q in extras.questions if not q.service_ids]
     if extras.advice:
         if lines:
             lines.append("")
