@@ -67,10 +67,13 @@ def booking_facts(booked: list[dict], company_data: dict | None, language: str) 
             continue
         service = ", ".join(n for n in (names.get(str(i), "") for i in b.get("service_ids", [])) if n)
         parts = [service or "storitev", when]
+        # Labelled: unlabelled, the summary took the employee "Luka
+        # Dobrovoljec" for the customer's name (live call 2026-12-02).
+        sl = language == "sl"
         if b.get("employee"):
-            parts.append(b["employee"])
+            parts.append(f"{'zaposleni' if sl else 'staff'}: {b['employee']}")
         if b.get("name"):
-            parts.append(b["name"])
+            parts.append(f"{'stranka' if sl else 'customer'}: {b['name']}")
         lines.append("- " + ", ".join(parts))
     if not lines:
         return ""

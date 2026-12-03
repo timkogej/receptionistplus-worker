@@ -101,6 +101,9 @@ from agent.booking_client import (
 
 logger = logging.getLogger("receptionistplus-worker.tools")
 
+# Filler right after a tool starts while the caller still waits (_filler_delay).
+FILLER_AFTER_SILENCE_SEC = 0.7
+
 _TIMEZONE = ZoneInfo("Europe/Ljubljana")
 
 # How old a successful check_slots may be when create_booking consumes it.
@@ -494,6 +497,9 @@ class BookingTools:
         # languages.py).
         self._filler_step = 0
         self.spoken_fillers: set[str] = set()
+        # Set by the worker: True while the caller has finished and the agent
+        # has said nothing yet in this reply.
+        self.reply_pending = lambda: False
         # async callback(booking: dict) after a successful create_booking —
         # worker.py sends the SMS confirmation from it. Runs in the
         # background so the caller hears the confirmation straight away.
@@ -577,6 +583,38 @@ class BookingTools:
         self._filler_step += 1
         self.spoken_fillers.add(text)
         return text
+
+    def _sms_sentence(self, phone: str) -> str:
+        """Where the SMS confirmation goes (Tim, live call 2026-12-02: "da
+        boste dobili SMS na to številko"), decided here: the model said "s
+        katere kličete" for a number the caller had dictated (evals)."""
+        caller = self._caller_phone or getattr(self, "_caller_customer_phone", None)
+        own_line = bool(caller) and normalize_phone(phone or "") == normalize_phone(caller)
+        if self._language == "sl":
+            return ("Potrdilo dobite po SMS-u na številko, s katere kličete." if own_line
+                    else "Potrdilo dobite po SMS-u na številko, ki ste mi jo povedali.")
+        return ("You'll get a text confirmation on the number you're calling from." if own_line
+                else "You'll get a text confirmation on the number you gave me.")
+
+    def _add_questions(self, result: dict, service_ids) -> None:
+        """The owner's before-booking questions for these services only
+        (booking_extras.render_extras_block lists none of the scoped ones)."""
+        questions = self.extras.questions_for(list(service_ids or []))
+        if questions:
+            result["before_booking_questions"] = questions
+
+    def _filler_delay(self, delay: float) -> float:
+        """A tool call means the webhook and a second LLM pass still to come.
+        When the caller has heard nothing since they stopped (already ~2 s of
+        model time), the filler goes out almost at once rather than after
+        `delay` more seconds: in the live call of 2026-12-02 a 2.44 s slot
+        lookup stayed under the 2.5 s delay and the caller heard 10.6 s of
+        silence. After a line of the agent's own, `delay` stands."""
+        try:
+            pending = bool(self.reply_pending())
+        except Exception:
+            pending = False
+        return FILLER_AFTER_SILENCE_SEC if pending else delay
 
     def _get_slots_filler(self, start_date: str, end_date: str) -> str:
         day = _weekday_for_filler(start_date, self._language) if start_date == end_date else None
@@ -767,7 +805,7 @@ class BookingTools:
         )
         try:
             async with context.with_filler(
-                self._get_slots_filler(start_date, end_date), delay=2.5
+                self._get_slots_filler(start_date, end_date), delay=self._filler_delay(2.5)
             ):
                 result = await booking_client.get_slots(
                     company_slug=self._company_slug,
@@ -798,7 +836,8 @@ class BookingTools:
                 result["spoken_times"] = spoken
         if window_note and isinstance(result, dict):
             result["note"] = window_note
-        if isinstance(result.get("slots"), dict):
+        if isinstance(result, dict) and isinstance(result.get("slots"), dict):
+            self._add_questions(result, service_ids)
             self.booking_interest = {
                 "service_ids": list(service_ids),
                 "date": start_date if start_date == end_date else None,
@@ -866,7 +905,8 @@ class BookingTools:
         )
         try:
             async with context.with_filler(
-                self._next_filler(pack(self._language).check_slots_fillers), delay=2.5
+                self._next_filler(pack(self._language).check_slots_fillers),
+                delay=self._filler_delay(2.5),
             ):
                 result = await booking_client.check_slots(
                     company_slug=self._company_slug,
@@ -895,6 +935,8 @@ class BookingTools:
             self._last_check_at = time_module.monotonic()
         else:
             self._last_check_key = None
+        if result.get("available") and isinstance(result, dict):
+            self._add_questions(result, service_ids)
         label = _day_label(date, self._language)
         if label and isinstance(result, dict):
             result["day_label"] = label
@@ -1059,7 +1101,8 @@ class BookingTools:
         self._last_check_key = None  # single use — force a fresh check per booking
         try:
             async with context.with_filler(
-                self._next_filler(pack(self._language).create_booking_fillers), delay=4.5
+                self._next_filler(pack(self._language).create_booking_fillers),
+                delay=self._filler_delay(4.5),
             ):
                 result = await booking_client.create_booking(
                     company_slug=self._company_slug,
@@ -1129,7 +1172,13 @@ class BookingTools:
         if result.get("success") and result.get("terminId"):
             self.created_termin_id = result["terminId"]
             self.booked.append(
-                {"date": date, "time": time, "service_ids": list(service_ids), "employee": result.get("oseba") or ""}
+                {
+                    "date": date,
+                    "time": time,
+                    "service_ids": list(service_ids),
+                    "employee": result.get("oseba") or "",
+                    "name": " ".join(p for p in (first_name, last_name) if p),
+                }
             )
             # A retry after an ambiguous outcome went through cleanly.
             self.owner_followup_reason = None
@@ -1159,6 +1208,11 @@ class BookingTools:
         said = spoken_time(time, self._language)
         if said and isinstance(result, dict):
             result["time_spoken"] = said
+        if isinstance(result, dict) and result.get("success") and not self._email_confirmation:
+            result["say_confirmation"] = self._sms_sentence(phone)
+            result["say_confirmation_message"] = (
+                "Say this sentence once, after the booking summary, as the only mention of the SMS."
+            )
         advice = self.extras.advice_for(service_ids)
         if advice and isinstance(result, dict) and result.get("success"):
             result["advice"] = advice

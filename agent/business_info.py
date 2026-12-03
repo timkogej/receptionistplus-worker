@@ -250,7 +250,7 @@ def render_confirmation_line(sms_confirmation: bool, language: str) -> str:
         return (
             "Confirmation: by SMS to the phone number of the booking — don't "
             "ask for an email, and don't explain that you don't need one: just "
-            "ask for the next detail. After booking, say briefly: \"You'll get a text confirmation.\""
+            "ask for the next detail. Don't mention the text before booking; after it, say once the sentence create_booking returns (say_confirmation)."
             if sms_confirmation
             else "Confirmation: by email — ask for the caller's email address, "
             "unless they confirmed being the existing customer named above with "
@@ -259,7 +259,7 @@ def render_confirmation_line(sms_confirmation: bool, language: str) -> str:
     return (
         "Potrdilo: pride po SMS na telefonsko številko rezervacije — za "
         "e-naslov ne sprašuj in ne razlagaj, da ga ne potrebuješ: preprosto "
-        "vprašaj za naslednji podatek. Po rezervaciji reci samo: \"Potrdilo dobite po SMS-u.\""
+        "vprašaj za naslednji podatek. SMS-a pred rezervacijo ne omenjaj; po njej enkrat povej stavek, ki ga vrne create_booking (say_confirmation)."
         if sms_confirmation
         else "Potrdilo: pride po e-pošti — vprašaj za e-poštni naslov, razen "
         "če je klicatelj potrdil, da je zgoraj navedena obstoječa stranka s "

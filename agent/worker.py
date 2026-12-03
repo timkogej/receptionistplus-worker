@@ -31,6 +31,7 @@ from livekit.agents import (
     llm,
 )
 from livekit.agents.llm import ChatMessage
+from livekit.agents.types import NOT_GIVEN
 from livekit.agents.metrics import EOUMetrics, LLMMetrics, STTMetrics, TTSMetrics
 from livekit.agents.utils.audio import audio_frames_from_file
 from livekit.agents.voice.turn import InterruptionOptions
@@ -44,6 +45,7 @@ from livekit.agents.voice.background_audio import (
 from livekit.plugins import elevenlabs, noise_cancellation, silero, soniox
 
 from agent.booking_client import BookingError, init_company
+from agent.hedged_llm import hedged_chat, split_fallback
 from agent.call_policy import (
     MAX_CALL_SEC,
     bill_call,
@@ -347,7 +349,27 @@ async def _warm_prompt_cache(session_llm, agent) -> None:
         primary.strict_ready = False  # until the strict request has answered
     else:
         return
-    for result in await asyncio.gather(relaxed(), strict(), return_exceptions=True):
+    async def backup() -> None:
+        # The fallback model answers hedged turns (hedged_llm.py); cold, its
+        # first token took 2.1 s instead of ~1 s (live call 2026-12-02).
+        if len(instances) < 2:
+            return
+        ctx = llm.ChatContext()
+        ctx.add_message(role="system", content=agent.instructions)
+        ctx.add_message(role="user", content="Halo?")
+        stream = instances[1].chat(
+            chat_ctx=ctx,
+            tools=list(agent.tools),
+            conn_options=APIConnectOptions(max_retry=1, timeout=WARM_TIMEOUT_SEC),
+        )
+        try:
+            async for _chunk in stream:
+                break
+        finally:
+            await stream.aclose()
+        logger.info("fallback prompt cache warmed in %.2fs", time.monotonic() - started)
+
+    for result in await asyncio.gather(relaxed(), strict(), backup(), return_exceptions=True):
         if isinstance(result, Exception):
             logger.warning("prompt cache warm-up failed: %r", result)
 
@@ -893,6 +915,26 @@ class ReceptionistAgent(QuieterAgent):
         if rest:
             yield llm.ChatChunk(id=chunk_id, delta=llm.ChoiceDelta(role="assistant", content=rest))
 
+    async def _hedged_llm_node(self, chat_ctx, tools, model_settings):
+        """Agent.default.llm_node, with the fallback model asked as well when
+        Claude is slow to start (hedged_llm.py)."""
+        session_llm = self.session.llm
+        primary, backup = split_fallback(session_llm)
+        if backup is None:
+            async for chunk in Agent.default.llm_node(self, chat_ctx, tools, model_settings):
+                yield chunk
+            return
+        tool_choice = model_settings.tool_choice if model_settings else NOT_GIVEN
+        async for chunk in hedged_chat(
+            primary,
+            backup,
+            chat_ctx=chat_ctx,
+            tools=tools,
+            tool_choice=tool_choice,
+            conn_options=self.session.conn_options.llm_conn_options,
+        ):
+            yield chunk
+
     async def _llm_node_filtered(self, chat_ctx, tools, model_settings):
         """The default LLM node, minus a first sentence of meta-commentary.
 
@@ -908,7 +950,7 @@ class ReceptionistAgent(QuieterAgent):
         filtering = True
         dropped = 0
         chat_ctx = with_half_hour_notes(chat_ctx, self._language)
-        async for chunk in Agent.default.llm_node(self, chat_ctx, tools, model_settings):
+        async for chunk in self._hedged_llm_node(chat_ctx, tools, model_settings):
             if not filtering:
                 yield chunk
                 continue
@@ -2816,6 +2858,7 @@ async def entrypoint(ctx: JobContext) -> None:
     booking_extras = BookingExtras.from_settings(settings_row)
     booking_tools.set_booking_extras(booking_extras)
     booking_ref["tools"] = booking_tools
+    booking_tools.reply_pending = lambda: reply_wait["since"] is not None
 
     # Caller hung up while the disclosure was playing / init was running.
     # _on_shutdown has logged (or will log) the call from the "close" event's

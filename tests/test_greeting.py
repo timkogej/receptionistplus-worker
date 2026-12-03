@@ -94,7 +94,9 @@ class Extras(unittest.TestCase):
             "booking_advice": [{"text": "Brez ličil.", "service_ids": []}],
         })
         block = render_extras_block(extras, {"services": [{"id": "18", "naziv": "Pedikura"}]})
-        self.assertIn('- For Pedikura: "Alergije?"', block)
+        # Scoped questions come with the slots (tools._add_questions), not here.
+        self.assertNotIn("Alergije?", block)
+        self.assertIn("before_booking_questions", block)
         self.assertIn('- For every service: "Brez ličil."', block)
         self.assertEqual(render_extras_block(BookingExtras(), {}), "")
 
