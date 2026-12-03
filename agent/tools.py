@@ -500,6 +500,9 @@ class BookingTools:
         # Set by the worker: True while the caller has finished and the agent
         # has said nothing yet in this reply.
         self.reply_pending = lambda: False
+        # Set by the worker: True once the agent has said something since
+        # the caller's last turn (the model's own "Pogledam." before a tool).
+        self.agent_spoke = lambda: False
         # async callback(booking: dict) after a successful create_booking —
         # worker.py sends the SMS confirmation from it. Runs in the
         # background so the caller hears the confirmation straight away.
@@ -616,7 +619,18 @@ class BookingTools:
             pending = False
         return FILLER_AFTER_SILENCE_SEC if pending else delay
 
+    def _agent_spoke(self) -> bool:
+        try:
+            return bool(self.agent_spoke())
+        except Exception:
+            return False
+
     def _get_slots_filler(self, start_date: str, end_date: str) -> str:
+        # After the model's own "Pogledam." a second "Trenutek, pogledam, kaj
+        # imamo prosto v petek." repeated it (live call 2026-12-03): carry on
+        # with a short "Še trenutek, prosim." instead.
+        if self._agent_spoke():
+            return self._next_filler(pack(self._language).check_slots_fillers)
         day = _weekday_for_filler(start_date, self._language) if start_date == end_date else None
         if day:
             return self._next_filler(pack(self._language).get_slots_day_fillers, day=day)
@@ -805,7 +819,8 @@ class BookingTools:
         )
         try:
             async with context.with_filler(
-                self._get_slots_filler(start_date, end_date), delay=self._filler_delay(2.5)
+                self._get_slots_filler(start_date, end_date),
+                delay=3.0 if self._agent_spoke() else self._filler_delay(2.5),
             ):
                 result = await booking_client.get_slots(
                     company_slug=self._company_slug,

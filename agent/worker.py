@@ -71,6 +71,7 @@ from agent.business_info import (
     render_confirmation_line,
 )
 from agent.call_metrics import CallMetrics
+from agent.caller_level import CallerLevel
 from agent.call_notes import CallNotes
 from agent.languages import (
     DEFAULT_LANGUAGE,
@@ -279,6 +280,14 @@ _KNOWN_FILLER_TEXTS = frozenset(
 # 2.6 since 2026-12-01 (1.8 before): "Trenutek." in front of a plain hello
 # sounded odd, and a first reply of ~2 s no longer needs it.
 THINKING_FILLER_AFTER_SEC = 2.6
+# Later replies (2026-12-03, Tim: after naming the service the caller heard
+# 5.5 s of nothing; he asked for an automatic "trenutek" there): the filler
+# goes out once the caller has waited this long since they stopped talking
+# (STT endpointing included), and never sooner than THINKING_FILLER_MIN_SEC
+# after the request went out. Replies are usually under way by ~2.7 s, so
+# only the slow ones (a tool call coming, Claude slow) get it.
+LATER_FILLER_AFTER_SILENCE_SEC = 3.0
+THINKING_FILLER_MIN_SEC = 0.6
 _THINKING_FILLERS = tuple(
     sorted({p for code in SUPPORTED_LANGUAGES for p in pack(code).thinking_fillers}, key=len, reverse=True)
 )
@@ -374,16 +383,42 @@ async def _warm_prompt_cache(session_llm, agent) -> None:
             logger.warning("prompt cache warm-up failed: %r", result)
 
 
+_LEADING_MOMENT = re.compile(
+    r"^\s*(?:(?:samo|še|le)\s+)?(?:trenutek|moment|sekundo)(?:,?\s*prosim)?\s*[,.!]?\s*",
+    re.IGNORECASE,
+)
+
+
+def _strip_leading_moment(text: str) -> str:
+    """"Samo trenutek, vpisujem." -> "Vpisujem." once "Trenutek." was said."""
+    rest = _LEADING_MOMENT.sub("", text, count=1)
+    if rest == text or not rest:
+        return text if not rest else rest
+    return rest[0].upper() + rest[1:]
+
+
+def _chunk_text(chunk) -> str | None:
+    """The text of a plain text chunk; None for anything else (tool calls)."""
+    delta = getattr(chunk, "delta", None)
+    if delta is None or getattr(delta, "tool_calls", None):
+        return None
+    content = getattr(delta, "content", None)
+    return content if isinstance(content, str) else None
+
+
 async def _with_thinking_filler(stream, make_filler, after_sec: float):
     """Pass `stream` through; if it yields nothing for `after_sec`, first
-    yield the text make_filler() returns, so the reply starts with it."""
+    yield the text make_filler() returns, so the reply starts with it. The
+    reply's own "Samo trenutek, ..." is then trimmed to avoid saying it twice."""
     it = stream.__aiter__()
     first = asyncio.ensure_future(it.__anext__())
     try:
         done, _ = await asyncio.wait({first}, timeout=after_sec)
+        filled = False
         if not done:
             filler = make_filler()
             if filler:
+                filled = True
                 yield llm.ChatChunk(
                     id="thinking-filler", delta=llm.ChoiceDelta(role="assistant", content=filler + " ")
                 )
@@ -391,7 +426,27 @@ async def _with_thinking_filler(stream, make_filler, after_sec: float):
             item = await first
         except StopAsyncIteration:
             return
-        yield item
+        if filled and _chunk_text(item) is not None:
+            # Gather the opening words (to ~30 characters) to trim a repeat.
+            head, held = _chunk_text(item), item
+            pending_item = None
+            while len(head) < 30:
+                try:
+                    nxt = await it.__anext__()
+                except StopAsyncIteration:
+                    break
+                text = _chunk_text(nxt)
+                if text is None:
+                    pending_item = nxt
+                    break
+                head += text
+            yield llm.ChatChunk(
+                id=held.id, delta=llm.ChoiceDelta(role="assistant", content=_strip_leading_moment(head))
+            )
+            if pending_item is not None:
+                yield pending_item
+        else:
+            yield item
         async for item in it:
             yield item
     finally:
@@ -802,6 +857,9 @@ class ReceptionistAgent(QuieterAgent):
         # Withheld number with find_customer: the phone number before the name.
         self._phone_first = phone_first
         self._thinking_filler_step = 0
+        # Set by entrypoint(): when the caller stopped talking with no reply
+        # yet (monotonic), else None. None outside a live call (evals).
+        self.reply_wait_since = lambda: None
         # Stored customer emails (caller ID match, find_customer, the
         # existing-customer guard). The prompt says never to read them out;
         # llm_node also replaces them, since the model still did now and then
@@ -846,16 +904,30 @@ class ReceptionistAgent(QuieterAgent):
         filler came out joined to the answer and only made it longer (live
         call 2026-10-26)."""
         first_reply = sum(1 for i in chat_ctx.items if getattr(i, "role", None) == "user") <= 1
-        if not self._thinking_filler or not first_reply:
+        after = THINKING_FILLER_AFTER_SEC if first_reply else self._later_filler_after()
+        if not self._thinking_filler or after is None:
             async for chunk in self._masked_llm_node(chat_ctx, tools, model_settings):
                 yield chunk
             return
         async for chunk in _with_thinking_filler(
             self._masked_llm_node(chat_ctx, tools, model_settings),
             self._next_thinking_filler,
-            THINKING_FILLER_AFTER_SEC,
+            after,
         ):
             yield chunk
+
+    def _later_filler_after(self) -> float | None:
+        """Seconds until "Trenutek." on a later reply, or None for none: only
+        right after the caller spoke (not after a tool result, where the
+        tool's own filler covers the wait) and never twice in a reply."""
+        try:
+            since = self.reply_wait_since()
+        except Exception:
+            since = None
+        if since is None:
+            return None
+        waited = time.monotonic() - since
+        return max(THINKING_FILLER_MIN_SEC, LATER_FILLER_AFTER_SILENCE_SEC - waited)
 
     def _questions_not_for_now(self) -> list[str]:
         bt = self._booking_tools
@@ -1634,6 +1706,16 @@ async def entrypoint(ctx: JobContext) -> None:
     # Receptionist+ from the dashboard got nothing.
     caller = await _wait_for_caller(ctx)
     caller_attrs = dict(caller.attributes) if caller is not None else {}
+    # The caller's raw audio level, for the logs only (caller_level.py).
+    caller_level = CallerLevel()
+    if caller is not None:
+        caller_level.start(caller)
+
+        async def _log_caller_level() -> None:
+            logger.info("caller level, last 30 s: %s", caller_level.describe(30))
+            await caller_level.aclose()
+
+        ctx.add_shutdown_callback(_log_caller_level)
     dialed_number = normalize_phone(caller_attrs.get(SIP_DIALED_NUMBER_ATTR))
     caller_phone = normalize_phone(caller_attrs.get(SIP_CALLER_NUMBER_ATTR))
     company_slug = await _resolve_company_slug(
@@ -2140,10 +2222,14 @@ async def entrypoint(ctx: JobContext) -> None:
             return
         if count == 1:
             phrases = pack(call_lang["code"]).still_there
-            logger.info("caller silent %.0fs — checking the line", CALLER_SILENCE_SEC)
+            logger.info(
+                "caller silent %.0fs — checking the line; caller level %s",
+                CALLER_SILENCE_SEC,
+                caller_level.describe(int(CALLER_SILENCE_SEC) + 2),
+            )
             session.say(phrases[0])
             return
-        logger.info("caller silent again — closing the call")
+        logger.info("caller silent again — closing the call; caller level %s", caller_level.describe(12))
         try:
             await asyncio.wait_for(
                 session.say(pack(call_lang["code"]).silence_closing, allow_interruptions=False),
@@ -2240,15 +2326,19 @@ async def entrypoint(ctx: JobContext) -> None:
     call_metrics = CallMetrics()
 
     # Caller stops talking -> agent starts talking, per reply.
-    reply_wait = {"since": None}
+    reply_wait = {"since": None, "spoke": False}
 
     def _on_user_state_for_gap(event) -> None:
         if event.new_state == "speaking":
             reply_wait["since"] = None
+            reply_wait["spoke"] = False
         elif event.old_state == "speaking":
             reply_wait["since"] = time.monotonic()
+            reply_wait["spoke"] = False
 
     def _on_agent_state_for_gap(event) -> None:
+        if event.new_state == "speaking":
+            reply_wait["spoke"] = True
         if event.new_state == "speaking" and reply_wait["since"] is not None:
             gap = time.monotonic() - reply_wait["since"]
             reply_wait["since"] = None
@@ -2859,6 +2949,7 @@ async def entrypoint(ctx: JobContext) -> None:
     booking_tools.set_booking_extras(booking_extras)
     booking_ref["tools"] = booking_tools
     booking_tools.reply_pending = lambda: reply_wait["since"] is not None
+    booking_tools.agent_spoke = lambda: reply_wait["spoke"]
 
     # Caller hung up while the disclosure was playing / init was running.
     # _on_shutdown has logged (or will log) the call from the "close" event's
@@ -3072,6 +3163,7 @@ async def entrypoint(ctx: JobContext) -> None:
         **prompt_args,
     )
     agent_ref["receptionist"] = receptionist_agent
+    receptionist_agent.reply_wait_since = lambda: reply_wait["since"]
     language_control.agent = receptionist_agent
     warm_task = asyncio.create_task(
         _warm_prompt_cache(session.llm, receptionist_agent), name="warm_prompt_cache"

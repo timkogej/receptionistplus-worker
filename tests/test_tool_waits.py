@@ -18,6 +18,13 @@ class FillerDelay(unittest.TestCase):
         bt.reply_pending = lambda: False
         self.assertEqual(bt._filler_delay(4.5), 4.5)
 
+    def test_after_model_spoke_slots_filler_continues(self):
+        bt = BookingTools("salon", COMPANY)
+        bt.agent_spoke = lambda: True
+        self.assertEqual(bt._get_slots_filler("2026-12-04", "2026-12-04"), "Še trenutek, prosim.")
+        bt.agent_spoke = lambda: False
+        self.assertIn("petek", bt._get_slots_filler("2026-12-04", "2026-12-04"))
+
     def test_broken_hook_is_harmless(self):
         bt = BookingTools("salon", COMPANY)
         bt.reply_pending = lambda: 1 / 0

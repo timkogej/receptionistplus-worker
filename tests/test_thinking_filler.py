@@ -46,6 +46,34 @@ class ThinkingFiller(unittest.TestCase):
                          "Masaža traja trideset minut.")
         self.assertEqual(W._without_thinking_filler("Preverim termine."), "Preverim termine.")
 
+    def test_reply_own_moment_is_not_repeated(self):
+        from livekit.agents import llm
+
+        def chunks(*parts):
+            return [llm.ChatChunk(id="x", delta=llm.ChoiceDelta(role="assistant", content=p)) for p in parts]
+
+        out = _collect(W._with_thinking_filler(
+            _stream(0.2, chunks("Samo trenutek", ", vpisujem", ".")), lambda: "Trenutek.", 0.05))
+        self.assertEqual("".join(out), "Trenutek. Vpisujem.")
+        out = _collect(W._with_thinking_filler(
+            _stream(0.2, chunks("Masaža glave", " je pri nas.")), lambda: "Trenutek.", 0.05))
+        self.assertEqual("".join(out), "Trenutek. Masaža glave je pri nas.")
+
+    def test_strip_leading_moment(self):
+        self.assertEqual(W._strip_leading_moment("Še trenutek, prosim. Pogledam."), "Pogledam.")
+        self.assertEqual(W._strip_leading_moment("Trenutek."), "Trenutek.")
+        self.assertEqual(W._strip_leading_moment("Pogledam."), "Pogledam.")
+
+    def test_later_reply_filler_timing(self):
+        import time
+        agent = W.ReceptionistAgent.__new__(W.ReceptionistAgent)
+        agent.reply_wait_since = lambda: None
+        self.assertIsNone(agent._later_filler_after())
+        agent.reply_wait_since = lambda: time.monotonic() - 1.0
+        self.assertAlmostEqual(agent._later_filler_after(), W.LATER_FILLER_AFTER_SILENCE_SEC - 1.0, delta=0.05)
+        agent.reply_wait_since = lambda: time.monotonic() - 10.0
+        self.assertEqual(agent._later_filler_after(), W.THINKING_FILLER_MIN_SEC)
+
     def test_interrupted_before_the_first_chunk(self):
         closed = []
 
